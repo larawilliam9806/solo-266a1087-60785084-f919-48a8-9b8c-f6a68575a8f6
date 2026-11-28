@@ -54,11 +54,25 @@ class FakeServer:
         self.reset()
         self.admin("POST", "/__admin__/seed", {"cronjobs": jobs})
 
+    def seed_with_configmaps(self, jobs: list[dict], configmaps: list[dict]) -> None:
+        """同时播种 CronJob（含 Pod 模板）与 ConfigMap。"""
+        self.reset()
+        self.admin(
+            "POST",
+            "/__admin__/seed",
+            {"cronjobs": jobs, "configmaps": configmaps},
+        )
+
     def add_fault(self, rule: dict) -> dict:
         return self.admin("POST", "/__admin__/faults", rule).json()
 
     def state(self, namespace: str, name: str) -> dict:
         return self.admin("GET", f"/__admin__/state/{namespace}/{name}").json()
+
+    def configmap_gets(self, namespace: str, name: str) -> int:
+        return self.admin(
+            "GET", f"/__admin__/configmaps/{namespace}/{name}/gets"
+        ).json()["gets"]
 
     def requests(self) -> list[dict]:
         return self.admin("GET", "/__admin__/requests").json()

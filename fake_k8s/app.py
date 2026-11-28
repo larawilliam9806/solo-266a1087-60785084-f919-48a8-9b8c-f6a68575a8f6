@@ -1,10 +1,9 @@
-"""替身 FastAPI 应用：实现 batch/v1 CronJob 的 GET / PATCH 及管理接口。"""
+"""替身 FastAPI 应用：实现 batch/v1 CronJob 与 v1 ConfigMap 的 GET/PATCH 及管理接口。"""
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import re
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -13,25 +12,36 @@ from fastapi.responses import JSONResponse
 
 from .store import FakeK8sStore, FaultRule, parse_header_fault
 
-_CRONJOB_RE = re.compile(
-    r"^/apis/batch/v1/namespaces/(?P<ns>[^/]+)/cronjobs/(?P<name>[^/]+)$"
-)
-
 store = FakeK8sStore()
+
+
+def _seed_cronjobs(items: list[dict[str, Any]]) -> None:
+    for item in items:
+        store.seed(
+            item["namespace"],
+            item["name"],
+            bool(item.get("suspend", False)),
+            item.get("schedule", "*/5 * * * *"),
+            item.get("template") or item.get("pod_template"),
+        )
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # 支持通过环境变量播种初始 CronJob，例如：
-    # FAKE_K8S_SEED='[{"namespace":"db-maint","name":"backup-job","suspend":false}]'
+    # 支持通过环境变量播种初始对象，例如：
+    # FAKE_K8S_SEED='{"cronjobs":[...],"configmaps":[...]}'
+    # 也兼容旧的纯 CronJob 列表写法。
     raw = os.getenv("FAKE_K8S_SEED")
     if raw:
-        for item in json.loads(raw):
-            store.seed(
-                item["namespace"], item["name"],
-                bool(item.get("suspend", False)),
-                item.get("schedule", "*/5 * * * *"),
-            )
+        payload = json.loads(raw)
+        if isinstance(payload, list):
+            _seed_cronjobs(payload)
+        else:
+            _seed_cronjobs(payload.get("cronjobs", []))
+            for item in payload.get("configmaps", []):
+                store.seed_configmap(
+                    item["namespace"], item["name"], item.get("data", {})
+                )
     yield
 
 
@@ -110,18 +120,51 @@ async def cronjob_object(namespace: str, name: str, request: Request) -> Respons
     return JSONResponse(snapshot)
 
 
+@app.get("/api/v1/namespaces/{namespace}/configmaps/{name}")
+async def configmap_object(namespace: str, name: str, request: Request) -> Response:
+    """读取 ConfigMap；支持 delay/error/drop 故障注入以模拟配置读取失败。"""
+    with store.lock:
+        key = (namespace, name)
+        store.configmap_gets[key] = store.configmap_gets.get(key, 0) + 1
+        obj = store.get_configmap(namespace, name)
+
+        rule = parse_header_fault(request.headers.get("x-fake-k8s-fault"))
+        if rule is None:
+            rule = store.match_fault(request.method, namespace, name)
+
+        if obj is None:
+            store.log(request.method, request.url.path, applied=False,
+                      fault=rule.action if rule else None)
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "kind": "Status",
+                    "status": "Failure",
+                    "reason": "NotFound",
+                    "message": f'configmaps "{name}" not found',
+                    "code": 404,
+                },
+            )
+        store.log(request.method, request.url.path, applied=True,
+                  fault=rule.action if rule else None)
+        snapshot = obj.to_k8s()
+
+    if rule is not None:
+        fault_resp = await _apply_fault(rule)
+        if fault_resp is not None:
+            return fault_resp
+    return JSONResponse(snapshot)
+
+
 # ---------------------------------------------------------------------- #
 # 管理接口：种子数据、故障注入、审计日志、状态查看
 # ---------------------------------------------------------------------- #
 @app.post("/__admin__/seed")
 async def seed(request: Request) -> dict[str, str]:
     body = await request.json()
-    for item in body.get("cronjobs", []):
-        store.seed(
-            item["namespace"], item["name"],
-            bool(item.get("suspend", False)),
-            item.get("schedule", "*/5 * * * *"),
-        )
+    _seed_cronjobs(body.get("cronjobs", []))
+    for item in body.get("configmaps", []):
+        store.seed_configmap(item["namespace"], item["name"], item.get("data", {}))
     return {"status": "seeded"}
 
 
@@ -154,9 +197,32 @@ async def list_objects() -> list[dict[str, Any]]:
     return [obj.to_k8s() for obj in store.objects.values()]
 
 
+@app.get("/__admin__/configmaps")
+async def list_configmaps() -> list[dict[str, Any]]:
+    return [obj.to_k8s() for obj in store.configmaps.values()]
+
+
+@app.get("/__admin__/configmaps/{namespace}/{name}/gets")
+async def configmap_get_count(namespace: str, name: str) -> dict[str, Any]:
+    """某 ConfigMap 自上次 reset 起被 GET 的次数（验证每轮最多读一次）。"""
+    return {
+        "namespace": namespace,
+        "name": name,
+        "gets": store.configmap_gets.get((namespace, name), 0),
+    }
+
+
 @app.get("/__admin__/state/{namespace}/{name}")
 async def get_state(namespace: str, name: str) -> dict[str, Any]:
     obj = store.get(namespace, name)
+    if obj is None:
+        return JSONResponse(status_code=404, content={"message": "not found"})
+    return obj.to_k8s()
+
+
+@app.get("/__admin__/configmap-state/{namespace}/{name}")
+async def get_configmap_state(namespace: str, name: str) -> dict[str, Any]:
+    obj = store.get_configmap(namespace, name)
     if obj is None:
         return JSONResponse(status_code=404, content={"message": "not found"})
     return obj.to_k8s()

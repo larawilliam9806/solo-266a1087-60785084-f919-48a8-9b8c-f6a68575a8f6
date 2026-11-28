@@ -3,12 +3,20 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 
 from .config import get_settings
+from .configmap_impact import ConfigMapImpactAnalyzer, CronJobNotFound
 from .db import Database
 from .k8s_client import K8sClient
-from .schemas import CronJobView, EndOrderRequest, OrderResponse, StartOrderRequest
+from .schemas import (
+    ConfigMapKeyImpactRequest,
+    ConfigMapKeyImpactResponse,
+    CronJobView,
+    EndOrderRequest,
+    OrderResponse,
+    StartOrderRequest,
+)
 from .service import MaintenanceService, OrderConflict, OrderNotFound
 
 settings = get_settings()
@@ -20,6 +28,7 @@ k8s = K8sClient(
     ca_file=settings.k8s_ca_file,
 )
 service = MaintenanceService(db, k8s)
+impact_analyzer = ConfigMapImpactAnalyzer(k8s)
 
 
 @asynccontextmanager
@@ -75,6 +84,46 @@ def list_orders() -> list[OrderResponse]:
 def list_cronjobs() -> list[CronJobView]:
     """查看各 CronJob 的引用计数、基线与当前暂停状态。"""
     return [CronJobView(**row) for row in service.list_cronjobs()]
+
+
+@app.post(
+    "/configmap-impact",
+    response_model=ConfigMapKeyImpactResponse,
+    tags=["ConfigMap 只读分析"],
+    summary="评估删除 ConfigMap data 键对 CronJob 启动的影响",
+)
+def configmap_impact(req: ConfigMapKeyImpactRequest) -> ConfigMapKeyImpactResponse:
+    """只读接口：不修改任何集群对象。
+
+    按容器比较删除指定 ConfigMap 的某个 data 键前后（该键存在时）的环境变量，
+    报告新增的启动阻塞与变量直接来源变化；结果只含变量名、来源与键名，不含配置值。
+    """
+    return _run_impact(req.namespace, req.configmap, req.key, req.cron_jobs)
+
+
+@app.get(
+    "/configmap-impact",
+    response_model=ConfigMapKeyImpactResponse,
+    tags=["ConfigMap 只读分析"],
+    summary="同上（查询参数形式，便于值班员用浏览器/curl 直接调用）",
+)
+def configmap_impact_get(
+    namespace: str,
+    configmap: str,
+    key: str,
+    cron_jobs: list[str] = Query(..., min_length=1),
+) -> ConfigMapKeyImpactResponse:
+    return _run_impact(namespace, configmap, key, cron_jobs)
+
+
+def _run_impact(
+    namespace: str, configmap: str, key: str, cron_jobs: list[str]
+) -> ConfigMapKeyImpactResponse:
+    try:
+        result = impact_analyzer.analyze(namespace, configmap, key, cron_jobs)
+    except CronJobNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return ConfigMapKeyImpactResponse(**result.to_dict())
 
 
 @app.get("/healthz", tags=["运维"])

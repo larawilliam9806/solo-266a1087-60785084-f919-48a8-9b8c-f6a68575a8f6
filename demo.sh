@@ -69,5 +69,13 @@ echo "==> 9. 最终集群状态：backup/cleanup 恢复运行，report 保持受
 req GET "$FAKE/__admin__/objects" | pp
 req GET "$API/cronjobs" | pp
 
+echo "==> 10. 只读分析：删除 db-config 的 DB_PASSWORD 键会影响哪些定时任务"
+req POST "$API/configmap-impact" "{
+  \"namespace\": \"$NS\",
+  \"configmap\": \"db-config\",
+  \"key\": \"DB_PASSWORD\",
+  \"cron_jobs\": [\"backup-job\", \"cleanup-job\", \"report-job\"]
+}" | pp
+
 echo
 echo "演示完成。可用 'docker compose logs maintenance-api' 查看服务日志。"
